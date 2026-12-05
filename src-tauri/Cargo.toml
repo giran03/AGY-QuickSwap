@@ -1,6 +1,6 @@
 [package]
 name = "agy-quickswap"
-version = "0.1.1"
+version = "0.1.2"
 description = "Quick account switcher for Antigravity Desktop App"
 authors = ["GuillanP"]
 edition = "2021"

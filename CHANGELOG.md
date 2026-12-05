@@ -2,6 +2,8 @@
 
 All notable user-visible changes to AGY-QuickSwap are documented in this file.
 
+## [0.1.2] - Unreleased
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed

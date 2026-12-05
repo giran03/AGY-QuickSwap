@@ -90,6 +90,6 @@ mod tests {
 
     #[test]
     fn returns_aligned_package_version() {
-        assert_eq!(get_app_version(), "0.1.1");
+        assert_eq!(get_app_version(), "0.1.2");
     }
 }
