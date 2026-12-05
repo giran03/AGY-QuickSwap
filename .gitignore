@@ -1,0 +1,35 @@
+# Local working docs & branding
+.docs/
+/brand/
+
+# Release & build outputs
+release/
+dist/
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+
+# Secrets & local databases
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.dpapi
+*.agyswap
+*.sqlite
+*.db
+
+# Logs, temp, OS & editor
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Agent leftovers
+graphify-out/
+.claude/settings.local.json
