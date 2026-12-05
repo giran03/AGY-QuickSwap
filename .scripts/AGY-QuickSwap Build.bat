@@ -28,6 +28,12 @@ if exist "package.json" (
   )
 )
 
+if not defined TAURI_SIGNING_PRIVATE_KEY (
+  if exist "%USERPROFILE%\.tauri\agy-quickswap.key" (
+    set "TAURI_SIGNING_PRIVATE_KEY=%USERPROFILE%\.tauri\agy-quickswap.key"
+  )
+)
+
 echo Building the app and compressed NSIS installer...
 where bun >nul 2>&1
 if not errorlevel 1 (
@@ -53,6 +59,11 @@ if errorlevel 1 (
   echo [error] Could not copy the installer to release\.
   goto :fail
 )
+if exist "%BUNDLE%\%SETUP%.sig" (
+  copy /y "%BUNDLE%\%SETUP%.sig" "release\%SETUP%.sig" >nul
+)
+
+powershell -NoProfile -Command "$f = 'release\%SETUP%'; $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower(); Set-Content -Path 'release\SHA256SUMS.txt' -Value \"$h  %SETUP%\" -Encoding ASCII; if (Test-Path \"$f.sig\") { $sig = (Get-Content -Raw \"$f.sig\").Trim(); $ver = (Get-Content -Raw 'package.json' | ConvertFrom-Json).version; $tag = \"v$ver\"; $url = \"https://github.com/giran03/AGY-QuickSwap/releases/download/$tag/%SETUP%\"; $obj = [ordered]@{ version = $ver; notes = \"AGY-QuickSwap $tag\"; pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); platforms = @{ 'windows-x86_64' = @{ signature = $sig; url = $url } } }; $obj | ConvertTo-Json -Depth 4 | Set-Content -Path 'release\latest.json' -Encoding UTF8 }"
 
 for %%A in ("release\%SETUP%") do set "SIZE=%%~zA"
 set /a SIZE_MB=%SIZE% / 1048576
