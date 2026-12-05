@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod core;
+pub mod dev;
 pub mod error;
 pub mod settings;
 pub mod tray;
@@ -9,8 +10,11 @@ use tauri::{Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    let mut builder = tauri::Builder::default();
+    if update::is_configured() {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    builder
         .setup(|app| {
             tray::setup_tray(app)?;
             update::init_updater(app.handle());
@@ -66,6 +70,15 @@ pub fn run() {
             update::download_and_install_update,
             update::restart_to_update,
             update::dismiss_whats_new,
+            update::dev_preview_update,
+            dev::is_dev_mode,
+            dev::dev_get_diagnostics,
+            dev::dev_set_trace_enabled,
+            dev::dev_write_runtime_snapshot,
+            dev::dev_reload_settings,
+            dev::dev_open_data_folder,
+            dev::dev_open_log_file,
+            dev::dev_restart_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AGY-QuickSwap");

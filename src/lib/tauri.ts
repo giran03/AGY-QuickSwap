@@ -44,6 +44,24 @@ export interface UpdateState {
   last_checked_at: number | null;
   error: string | null;
   whats_new_version: string | null;
+  is_preview?: boolean;
+}
+
+export interface RuntimeSnapshot {
+  version: string;
+  build_profile: "debug" | "release";
+  pid: number;
+  trace_enabled: boolean;
+  profile_count: number;
+  antigravity_running: boolean;
+  theme: ThemeMode;
+  update_mode: UpdateMode;
+  tray_left_click: TrayLeftClick;
+  hotkey_enabled: boolean;
+  start_with_windows: boolean;
+  confirm_before_close: boolean;
+  auto_force_close: boolean;
+  include_cookies: boolean;
 }
 
 export interface ProfileMeta {
@@ -236,4 +254,42 @@ export function restartToUpdate(): Promise<void> {
 
 export function dismissWhatsNew(): Promise<void> {
   return invoke<void>("dismiss_whats_new");
+}
+
+export function isDevMode(): Promise<boolean> {
+  return invoke<boolean>("is_dev_mode");
+}
+
+export function devPreviewUpdate(
+  kind: "available" | "ready" | "install_failed" | "reset"
+): Promise<UpdateState> {
+  return invoke<UpdateState>("dev_preview_update", { kind });
+}
+
+export function devGetDiagnostics(): Promise<RuntimeSnapshot> {
+  return invoke<RuntimeSnapshot>("dev_get_diagnostics");
+}
+
+export function devSetTraceEnabled(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("dev_set_trace_enabled", { enabled });
+}
+
+export function devWriteRuntimeSnapshot(): Promise<RuntimeSnapshot> {
+  return invoke<RuntimeSnapshot>("dev_write_runtime_snapshot");
+}
+
+export function devReloadSettings(): Promise<Settings> {
+  return invoke<Settings>("dev_reload_settings");
+}
+
+export function devOpenDataFolder(): Promise<void> {
+  return invoke<void>("dev_open_data_folder");
+}
+
+export function devOpenLogFile(): Promise<void> {
+  return invoke<void>("dev_open_log_file");
+}
+
+export function devRestartApp(): Promise<void> {
+  return invoke<void>("dev_restart_app");
 }

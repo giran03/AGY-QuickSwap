@@ -5,6 +5,7 @@ import {
   AntigravityProcessStatus,
   LiveAccountStatus,
   ProfileMeta,
+  RuntimeSnapshot,
   Settings,
   SwapNeedsForcePayload,
   ThemeMode,
@@ -15,6 +16,14 @@ import {
   captureCurrentAccount,
   checkForUpdates,
   deleteProfile,
+  devGetDiagnostics,
+  devOpenDataFolder,
+  devOpenLogFile,
+  devPreviewUpdate,
+  devReloadSettings,
+  devRestartApp,
+  devSetTraceEnabled,
+  devWriteRuntimeSnapshot,
   dismissWhatsNew,
   downloadAndInstallUpdate,
   exportVault,
@@ -27,6 +36,7 @@ import {
   getUpdateState,
   hasRollback,
   importVault,
+  isDevMode,
   listProfiles,
   pickExportVaultPath,
   pickImportVaultPath,
@@ -42,11 +52,11 @@ import {
 
 const SWATCH_COLORS = ["#4f8cff", "#34c759", "#ff9f0a", "#ff453a", "#af52de", "#30b0c7"];
 
-type Tab = "accounts" | "settings";
+type Tab = "accounts" | "settings" | "dev";
 
 type ModalState =
-  | { kind: "capture"; label: string; color: string; swapAfterSaveId?: string }
-  | { kind: "rename"; id: string; label: string; color: string }
+  | { kind: "capture"; label: string; color: string; swapAfterSaveId?: string; customColorOpen?: boolean }
+  | { kind: "rename"; id: string; label: string; color: string; customColorOpen?: boolean }
   | { kind: "delete"; id: string; label: string }
   | { kind: "force_swap"; id: string; label: string; pids: number[] }
   | { kind: "force_rollback"; pids: number[] }
@@ -66,9 +76,10 @@ type ModalState =
       detectedEmail: string | null;
       needsForce?: boolean;
       pids?: number[];
+      customColorOpen?: boolean;
     }
-  | { kind: "export_vault"; destPath: string }
-  | { kind: "import_vault"; srcPath: string };
+  | { kind: "export_vault"; destPath: string; password?: string; confirm?: string; error?: string }
+  | { kind: "import_vault"; srcPath: string; password?: string; error?: string };
 
 interface AppState {
   tab: Tab;
@@ -80,6 +91,8 @@ interface AppState {
   status: AntigravityProcessStatus;
   rollbackAvailable: boolean;
   updateState: UpdateState;
+  devMode: boolean;
+  devDiagnostics: RuntimeSnapshot | null;
   busy: boolean;
   recordingHotkey: boolean;
   draggedProfileId: string | null;
@@ -130,6 +143,8 @@ const state: AppState = {
     error: null,
     whats_new_version: null,
   },
+  devMode: false,
+  devDiagnostics: null,
   busy: false,
   recordingHotkey: false,
   draggedProfileId: null,
@@ -216,7 +231,7 @@ function applyTheme(theme: ThemeMode): void {
 
 async function refreshAll(): Promise<void> {
   try {
-    const [version, settings, profiles, activeProfileId, liveStatus, status, rollbackAvailable, updateState] =
+    const [version, settings, profiles, activeProfileId, liveStatus, status, rollbackAvailable, updateState, devMode] =
       await Promise.all([
         getAppVersion(),
         getSettings(),
@@ -226,6 +241,7 @@ async function refreshAll(): Promise<void> {
         getAntigravityStatus(),
         hasRollback(),
         getUpdateState(),
+        isDevMode(),
       ]);
     state.version = version;
     state.settings = settings;
@@ -235,11 +251,19 @@ async function refreshAll(): Promise<void> {
     state.status = status;
     state.rollbackAvailable = rollbackAvailable;
     state.updateState = updateState;
+    state.devMode = devMode;
+    if (devMode) {
+      state.devDiagnostics = await devGetDiagnostics();
+    } else if (state.tab === "dev") {
+      state.tab = "accounts";
+    }
     applyTheme(settings.theme);
   } catch (err) {
     state.banner = { kind: "error", text: formatError(err).message };
   }
-  render();
+  if (!state.modal) {
+    render();
+  }
 }
 
 async function performSwap(
@@ -416,16 +440,233 @@ function formatHotkeyEvent(event: KeyboardEvent): string | null {
   return parts.join("+");
 }
 
+function clamp01(n: number): number {
+  return Math.max(0, Math.min(1, n));
+}
+
+function hexToHsv(hex: string): [number, number, number] {
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return [220, 0.7, 0.9];
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  const s = max === 0 ? 0 : d / max;
+  return [h, s, max];
+}
+
+function hsvToHex(h: number, s: number, v: number): string {
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  const toHex = (n: number) =>
+    Math.round((n + m) * 255)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function getModalColor(): string | null {
+  if (state.modal?.kind === "capture" || state.modal?.kind === "rename") {
+    return state.modal.color;
+  }
+  if (state.modal?.kind === "add_account") {
+    return state.modal.saveColor;
+  }
+  return null;
+}
+
+function setModalColor(hex: string): void {
+  if (state.modal?.kind === "capture" || state.modal?.kind === "rename") {
+    state.modal.color = hex;
+  } else if (state.modal?.kind === "add_account") {
+    state.modal.saveColor = hex;
+  }
+}
+
+function renderColorField(currentColor: string, open: boolean, attrName: "data-swatch" | "data-add-swatch"): string {
+  const isCustom = !SWATCH_COLORS.some((c) => c.toLowerCase() === currentColor.toLowerCase());
+  const swatches = SWATCH_COLORS.map(
+    (c) =>
+      `<button type="button" class="swatch ${currentColor.toLowerCase() === c.toLowerCase() ? "selected" : ""}" ${attrName}="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
+  ).join("");
+  const plusSvg = `<svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M5 1.5v7M1.5 5h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+  const customBtn = `<button type="button" class="swatch custom-swatch ${isCustom || open ? "selected" : ""}" data-action="toggle-custom-color" style="${isCustom ? `background:${escapeHtml(currentColor)}` : ""}" aria-label="Custom color" title="Custom color">${isCustom ? "" : plusSvg}</button>`;
+
+  const pickerHtml = open
+    ? `
+      <div class="color-picker-panel">
+        <canvas id="cp-sv" class="cp-sv" width="184" height="114"></canvas>
+        <canvas id="cp-hue" class="cp-hue" width="16" height="114"></canvas>
+        <div class="cp-info">
+          <div id="cp-preview" class="cp-preview" style="background:${escapeHtml(currentColor)}"></div>
+          <label class="field-label" for="cp-hex">Hex</label>
+          <input id="cp-hex" class="text-input cp-hex" type="text" maxlength="7" value="${escapeHtml(currentColor)}" spellcheck="false" />
+        </div>
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="field-group">
+      <span class="field-label">Color Tag</span>
+      <div class="swatches">${swatches}${customBtn}</div>
+      ${pickerHtml}
+    </div>
+  `;
+}
+
+function paintColorPickerCanvases(h: number, s: number, v: number): void {
+  const sv = document.getElementById("cp-sv") as HTMLCanvasElement | null;
+  const hue = document.getElementById("cp-hue") as HTMLCanvasElement | null;
+  if (sv) {
+    const ctx = sv.getContext("2d");
+    if (ctx) {
+      const w = sv.width;
+      const ht = sv.height;
+      ctx.fillStyle = `hsl(${h}, 100%, 50%)`;
+      ctx.fillRect(0, 0, w, ht);
+      const whiteGrad = ctx.createLinearGradient(0, 0, w, 0);
+      whiteGrad.addColorStop(0, "#ffffff");
+      whiteGrad.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.fillStyle = whiteGrad;
+      ctx.fillRect(0, 0, w, ht);
+      const blackGrad = ctx.createLinearGradient(0, 0, 0, ht);
+      blackGrad.addColorStop(0, "rgba(0,0,0,0)");
+      blackGrad.addColorStop(1, "#000000");
+      ctx.fillStyle = blackGrad;
+      ctx.fillRect(0, 0, w, ht);
+
+      const cx = clamp01(s) * w;
+      const cy = (1 - clamp01(v)) * ht;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 5.5, 0, Math.PI * 2);
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, 6.5, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(0,0,0,0.45)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+  if (hue) {
+    const ctx = hue.getContext("2d");
+    if (ctx) {
+      const w = hue.width;
+      const ht = hue.height;
+      const grad = ctx.createLinearGradient(0, 0, 0, ht);
+      for (let i = 0; i <= 6; i++) {
+        grad.addColorStop(i / 6, `hsl(${i * 60}, 100%, 50%)`);
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, ht);
+
+      const y = clamp01(h / 360) * ht;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, Math.max(0, Math.min(ht - 3, y - 1.5)), w, 3);
+      ctx.strokeStyle = "rgba(0,0,0,0.5)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, Math.max(0.5, Math.min(ht - 3.5, y - 1.5)), w - 1, 3);
+    }
+  }
+}
+
+function mountColorPicker(): void {
+  const color = getModalColor();
+  if (!color) return;
+  const sv = document.getElementById("cp-sv") as HTMLCanvasElement | null;
+  const hue = document.getElementById("cp-hue") as HTMLCanvasElement | null;
+  if (!sv || !hue) return;
+
+  let [h, s, v] = hexToHsv(color);
+  paintColorPickerCanvases(h, s, v);
+
+  const syncDom = () => {
+    const hex = hsvToHex(h, s, v);
+    setModalColor(hex);
+    paintColorPickerCanvases(h, s, v);
+    const preview = document.getElementById("cp-preview");
+    if (preview) preview.style.background = hex;
+    const hexInput = document.getElementById("cp-hex") as HTMLInputElement | null;
+    if (hexInput && document.activeElement !== hexInput) hexInput.value = hex;
+    const customBtn = document.querySelector<HTMLElement>(".custom-swatch");
+    if (customBtn) {
+      customBtn.style.background = hex;
+      customBtn.innerHTML = "";
+    }
+  };
+
+  const handleSvPointer = (e: PointerEvent) => {
+    const rect = sv.getBoundingClientRect();
+    s = clamp01((e.clientX - rect.left) / rect.width);
+    v = 1 - clamp01((e.clientY - rect.top) / rect.height);
+    syncDom();
+  };
+
+  const handleHuePointer = (e: PointerEvent) => {
+    const rect = hue.getBoundingClientRect();
+    h = clamp01((e.clientY - rect.top) / rect.height) * 359.9;
+    syncDom();
+  };
+
+  const bindDrag = (el: HTMLCanvasElement, fn: (e: PointerEvent) => void) => {
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      fn(e);
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (e.buttons === 1) fn(e);
+    });
+  };
+
+  bindDrag(sv, handleSvPointer);
+  bindDrag(hue, handleHuePointer);
+
+  const hexInput = document.getElementById("cp-hex") as HTMLInputElement | null;
+  hexInput?.addEventListener("input", () => {
+    const raw = hexInput.value.trim();
+    const normalized = raw.startsWith("#") ? raw : `#${raw}`;
+    if (/^#[0-9a-fA-F]{6}$/.test(normalized)) {
+      [h, s, v] = hexToHsv(normalized);
+      setModalColor(normalized.toLowerCase());
+      paintColorPickerCanvases(h, s, v);
+      const preview = document.getElementById("cp-preview");
+      if (preview) preview.style.background = normalized;
+      const customBtn = document.querySelector<HTMLElement>(".custom-swatch");
+      if (customBtn) {
+        customBtn.style.background = normalized;
+        customBtn.innerHTML = "";
+      }
+    }
+  });
+}
+
 function renderModal(): string {
   const m = state.modal;
   if (!m) return "";
 
   if (m.kind === "capture" || m.kind === "rename") {
     const isCapture = m.kind === "capture";
-    const swatches = SWATCH_COLORS.map(
-      (c) =>
-        `<button type="button" class="swatch ${m.color === c ? "selected" : ""}" data-swatch="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
-    ).join("");
     return `
       <div class="modal-backdrop" data-action="close-modal">
         <form class="modal-card" id="profile-form">
@@ -434,10 +675,7 @@ function renderModal(): string {
             <label class="field-label" for="profile-label-input">Label</label>
             <input id="profile-label-input" class="text-input" type="text" maxlength="40" required value="${escapeHtml(m.label)}" placeholder="e.g. Work, Personal" />
           </div>
-          <div class="field-group">
-            <span class="field-label">Color Tag</span>
-            <div class="swatches">${swatches}</div>
-          </div>
+          ${renderColorField(m.color, Boolean(m.customColorOpen), "data-swatch")}
           <div class="modal-actions">
             <button type="button" class="btn" data-action="close-modal" ${state.busy ? "disabled" : ""}>Cancel</button>
             <button type="submit" class="btn btn-primary" ${state.busy ? "disabled" : ""}>${isCapture ? (m.swapAfterSaveId ? "Save & Swap" : "Save") : "Update"}</button>
@@ -565,10 +803,6 @@ function renderModal(): string {
       `;
     }
 
-    const swatches = SWATCH_COLORS.map(
-      (c) =>
-        `<button type="button" class="swatch ${m.saveColor === c ? "selected" : ""}" data-add-swatch="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
-    ).join("");
     return `
       <div class="modal-backdrop" data-action="close-modal">
         <form class="modal-card" id="add-account-save-form">
@@ -578,10 +812,7 @@ function renderModal(): string {
             <label class="field-label" for="add-new-label-input">Label</label>
             <input id="add-new-label-input" class="text-input" type="text" maxlength="40" required value="${escapeHtml(m.saveLabel)}" placeholder="e.g. Work, Personal" />
           </div>
-          <div class="field-group">
-            <span class="field-label">Color Tag</span>
-            <div class="swatches">${swatches}</div>
-          </div>
+          ${renderColorField(m.saveColor, Boolean(m.customColorOpen), "data-add-swatch")}
           <div class="modal-actions">
             <button type="button" class="btn" data-action="close-modal" ${state.busy ? "disabled" : ""}>Cancel</button>
             <button type="submit" class="btn btn-primary" ${state.busy ? "disabled" : ""}>Save Account</button>
@@ -597,13 +828,14 @@ function renderModal(): string {
         <form class="modal-card" id="export-vault-form">
           <h2 class="modal-title">Export Encrypted Vault</h2>
           <p class="modal-body">Choose a password to encrypt your accounts into <code>.agyswap</code>.</p>
+          ${m.error ? `<div class="banner error">${escapeHtml(m.error)}</div>` : ""}
           <div class="field-group">
             <label class="field-label" for="export-password-input">Password</label>
-            <input id="export-password-input" class="text-input" type="password" required minlength="4" autocomplete="new-password" placeholder="Enter export password" />
+            <input id="export-password-input" class="text-input" type="password" required minlength="4" autocomplete="new-password" placeholder="Enter export password" value="${escapeHtml(m.password ?? "")}" />
           </div>
           <div class="field-group">
             <label class="field-label" for="export-password-confirm">Confirm Password</label>
-            <input id="export-password-confirm" class="text-input" type="password" required minlength="4" autocomplete="new-password" placeholder="Confirm password" />
+            <input id="export-password-confirm" class="text-input" type="password" required minlength="4" autocomplete="new-password" placeholder="Confirm password" value="${escapeHtml(m.confirm ?? "")}" />
           </div>
           <div class="modal-actions">
             <button type="button" class="btn" data-action="close-modal" ${state.busy ? "disabled" : ""}>Cancel</button>
@@ -620,9 +852,10 @@ function renderModal(): string {
         <form class="modal-card" id="import-vault-form">
           <h2 class="modal-title">Import Encrypted Vault</h2>
           <p class="modal-body">Enter the password used to encrypt this <code>.agyswap</code> file.</p>
+          ${m.error ? `<div class="banner error">${escapeHtml(m.error)}</div>` : ""}
           <div class="field-group">
             <label class="field-label" for="import-password-input">Password</label>
-            <input id="import-password-input" class="text-input" type="password" required autocomplete="current-password" placeholder="Enter vault password" />
+            <input id="import-password-input" class="text-input" type="password" required autocomplete="current-password" placeholder="Enter vault password" value="${escapeHtml(m.password ?? "")}" />
           </div>
           <div class="modal-actions">
             <button type="button" class="btn" data-action="close-modal" ${state.busy ? "disabled" : ""}>Cancel</button>
@@ -771,6 +1004,82 @@ function renderUpdateStatusBox(): string {
       ${notesHtml}
       ${errorHtml}
     </div>
+  `;
+}
+
+function renderDevView(): string {
+  if (!state.devMode) return "";
+  const u = state.updateState;
+  const realBusy = u.status === "downloading" || u.status === "installing";
+  const d = state.devDiagnostics;
+
+  return `
+    <section class="content-scroll">
+      <div class="settings-card">
+        <div class="setting-section-label">Update &amp; Modal Previews (In-Memory Only)</div>
+        <div class="setting-desc">Simulates UI states using version 99.0.0-dev without network calls or disk changes.</div>
+        <div class="portability-actions">
+          <button type="button" class="btn" data-action="dev-preview-update" data-kind="available" ${realBusy ? "disabled" : ""}>Simulate Update Available</button>
+          <button type="button" class="btn" data-action="dev-preview-update" data-kind="ready" ${realBusy ? "disabled" : ""}>Simulate Downloaded</button>
+          <button type="button" class="btn" data-action="dev-preview-update" data-kind="install_failed" ${realBusy ? "disabled" : ""}>Simulate Install Failed</button>
+          <button type="button" class="btn" data-action="dev-preview-update" data-kind="reset" ${!u.is_preview ? "disabled" : ""}>Reset Preview</button>
+        </div>
+        <div class="portability-actions">
+          <button type="button" class="btn" data-action="dev-preview-unsaved">Preview Unsaved Guard</button>
+          <button type="button" class="btn" data-action="dev-preview-force">Preview Force-Close</button>
+          <button type="button" class="btn" data-action="dev-preview-error">Preview Error Banner</button>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <div class="setting-section-label">Live Iteration &amp; Triggers</div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-title">Refresh app state</div>
+            <div class="setting-desc">Re-fetches profiles, live account status, processes, and update state</div>
+          </div>
+          <button type="button" class="btn" data-action="refresh">Refresh</button>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-title">Reload config from disk</div>
+            <div class="setting-desc">Strictly parses settings.json without overwriting on error</div>
+          </div>
+          <button type="button" class="btn" data-action="dev-reload-settings">Reload</button>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-title">Restart app</div>
+            <div class="setting-desc">Relaunches AGY-QuickSwap in dev mode and exits this instance</div>
+          </div>
+          <button type="button" class="btn btn-danger" data-action="dev-restart">Restart</button>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <div class="setting-section-label">Diagnostics &amp; Logging</div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-title">Verbose trace logging</div>
+            <div class="setting-desc">Writes allowlisted dev trace events to dev-trace.log (no restart required)</div>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" data-setting-toggle="dev_trace" ${d?.trace_enabled ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="portability-actions">
+          <button type="button" class="btn" data-action="dev-write-snapshot">Write Runtime Snapshot</button>
+          <button type="button" class="btn" data-action="dev-open-log">Open Log File</button>
+          <button type="button" class="btn" data-action="dev-open-data">Open Data Folder</button>
+        </div>
+        ${
+          d
+            ? `<div class="setting-desc">v${escapeHtml(d.version)} · ${escapeHtml(d.build_profile)} · PID ${d.pid} · ${d.profile_count} profile(s) · Antigravity ${d.antigravity_running ? "running" : "idle"}</div>`
+            : ""
+        }
+      </div>
+    </section>
   `;
 }
 
@@ -971,6 +1280,41 @@ function renderSettingsView(): string {
   `;
 }
 
+function renderUpdateFooter(): string {
+  const u = state.updateState;
+  const ver = escapeHtml(u.available_version ?? "");
+  let text = "";
+  let actionHtml = "";
+
+  if (u.status === "available") {
+    text = `Update v${ver} available`;
+    actionHtml = `
+      <button type="button" class="update-footer-btn secondary" data-action="tab" data-tab="settings">Details</button>
+      <button type="button" class="update-footer-btn" data-action="install-update">Install</button>
+    `;
+  } else if (u.status === "downloading") {
+    text = `Downloading v${ver}… ${u.progress_percent ?? 0}%`;
+  } else if (u.status === "ready" || u.status === "installed") {
+    text = `Update v${ver} ready`;
+    actionHtml = `
+      <button type="button" class="update-footer-btn" data-action="restart-to-update">Restart to update</button>
+    `;
+  } else if (u.status === "installing") {
+    text = `Installing v${ver}…`;
+  } else {
+    return "";
+  }
+
+  return `
+    <footer class="update-footer">
+      <span class="update-footer-text">${text}${u.is_preview ? " (Preview)" : ""}</span>
+      <div class="update-footer-actions">${actionHtml}</div>
+    </footer>
+  `;
+}
+
+let lastRenderedModalKind: ModalState["kind"] | null = null;
+
 function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
@@ -1025,11 +1369,16 @@ function render(): void {
       <div class="app-body">
       <header class="app-header">
         <div class="brand-group">
-          <h1 class="app-title">${state.tab === "accounts" ? "Accounts" : "Settings"}</h1>
+          <h1 class="app-title">${state.tab === "accounts" ? "Accounts" : state.tab === "dev" ? "Dev" : "Settings"}</h1>
         </div>
         <nav class="segmented" aria-label="Views">
           <button type="button" class="seg-btn ${state.tab === "accounts" ? "active" : ""}" data-action="tab" data-tab="accounts">Accounts</button>
           <button type="button" class="seg-btn ${state.tab === "settings" ? "active" : ""}" data-action="tab" data-tab="settings">Settings</button>
+          ${
+            state.devMode
+              ? `<button type="button" class="seg-btn ${state.tab === "dev" ? "active" : ""}" data-action="tab" data-tab="dev">Dev</button>`
+              : ""
+          }
         </nav>
       </header>
 
@@ -1043,27 +1392,35 @@ function render(): void {
 
       ${whatsNewHtml}
       ${bannerHtml}
-      ${state.tab === "accounts" ? renderAccountsView() : renderSettingsView()}
+      ${state.tab === "accounts" ? renderAccountsView() : state.tab === "dev" && state.devMode ? renderDevView() : renderSettingsView()}
       ${renderModal()}
       </div>
+      ${renderUpdateFooter()}
     </main>
   `;
 
-  if (state.modal && (state.modal.kind === "capture" || state.modal.kind === "rename")) {
-    const input = document.getElementById("profile-label-input") as HTMLInputElement | null;
-    input?.focus();
-    input?.select();
-  } else if (state.modal?.kind === "add_account" && state.modal.step === 3) {
-    const input = document.getElementById("add-new-label-input") as HTMLInputElement | null;
-    input?.focus();
-    input?.select();
-  } else if (state.modal?.kind === "export_vault") {
-    const input = document.getElementById("export-password-input") as HTMLInputElement | null;
-    input?.focus();
-  } else if (state.modal?.kind === "import_vault") {
-    const input = document.getElementById("import-password-input") as HTMLInputElement | null;
-    input?.focus();
+  const modalKind = state.modal?.kind ?? null;
+  const modalOpened = modalKind !== lastRenderedModalKind;
+  lastRenderedModalKind = modalKind;
+
+  if (modalOpened) {
+    if (state.modal && (state.modal.kind === "capture" || state.modal.kind === "rename")) {
+      const input = document.getElementById("profile-label-input") as HTMLInputElement | null;
+      input?.focus();
+      input?.select();
+    } else if (state.modal?.kind === "add_account" && state.modal.step === 3) {
+      const input = document.getElementById("add-new-label-input") as HTMLInputElement | null;
+      input?.focus();
+      input?.select();
+    } else if (state.modal?.kind === "export_vault") {
+      const input = document.getElementById("export-password-input") as HTMLInputElement | null;
+      input?.focus();
+    } else if (state.modal?.kind === "import_vault") {
+      const input = document.getElementById("import-password-input") as HTMLInputElement | null;
+      input?.focus();
+    }
   }
+  mountColorPicker();
 }
 
 function wireEvents(): void {
@@ -1100,6 +1457,20 @@ function wireEvents(): void {
     }
 
     const action = actionEl.dataset.action;
+    if (action === "toggle-custom-color") {
+      if (state.modal?.kind === "capture" || state.modal?.kind === "rename") {
+        const labelInput = document.getElementById("profile-label-input") as HTMLInputElement | null;
+        if (labelInput) state.modal.label = labelInput.value;
+        state.modal.customColorOpen = !state.modal.customColorOpen;
+        render();
+      } else if (state.modal?.kind === "add_account") {
+        const labelInput = document.getElementById("add-new-label-input") as HTMLInputElement | null;
+        if (labelInput) state.modal.saveLabel = labelInput.value;
+        state.modal.customColorOpen = !state.modal.customColorOpen;
+        render();
+      }
+      return;
+    }
     if (action === "win-minimize") {
       void getCurrentWindow().minimize();
     } else if (action === "win-maximize") {
@@ -1251,6 +1622,66 @@ function wireEvents(): void {
         state.updateState = { ...state.updateState, whats_new_version: null };
         render();
       })();
+    } else if (action === "dev-preview-update" && state.devMode && actionEl.dataset.kind) {
+      const kind = actionEl.dataset.kind as "available" | "ready" | "install_failed" | "reset";
+      void (async () => {
+        try {
+          state.updateState = await devPreviewUpdate(kind);
+          if (kind !== "reset") {
+            state.tab = "settings";
+          }
+        } catch (err) {
+          state.banner = { kind: "error", text: formatError(err).message };
+        }
+        render();
+      })();
+    } else if (action === "dev-preview-unsaved" && state.devMode) {
+      state.modal = {
+        kind: "confirm_swap",
+        id: state.profiles[0]?.id ?? "preview-id",
+        label: state.profiles[0]?.label ?? "Sample Account",
+        unsavedEmail: "p***@example.com",
+        antigravityRunning: true,
+      };
+      render();
+    } else if (action === "dev-preview-force" && state.devMode) {
+      state.modal = {
+        kind: "force_swap",
+        id: state.profiles[0]?.id ?? "preview-id",
+        label: state.profiles[0]?.label ?? "Sample Account",
+        pids: [12345, 67890],
+      };
+      render();
+    } else if (action === "dev-preview-error" && state.devMode) {
+      state.banner = { kind: "error", text: "Preview error banner (simulated, no error occurred)." };
+      render();
+    } else if (action === "dev-reload-settings" && state.devMode) {
+      void (async () => {
+        try {
+          state.settings = await devReloadSettings();
+          applyTheme(state.settings.theme);
+          state.banner = { kind: "info", text: "Reloaded settings.json strictly from disk." };
+        } catch (err) {
+          state.banner = { kind: "error", text: formatError(err).message };
+        }
+        render();
+      })();
+    } else if (action === "dev-restart" && state.devMode) {
+      void devRestartApp();
+    } else if (action === "dev-write-snapshot" && state.devMode) {
+      void (async () => {
+        try {
+          state.devDiagnostics = await devWriteRuntimeSnapshot();
+          state.banner = { kind: "info", text: "Wrote allowlisted runtime snapshot to dev-trace.log." };
+        } catch (err) {
+          state.banner = { kind: "error", text: formatError(err).message };
+        }
+        render();
+      })();
+    } else if (action === "dev-open-log" && state.devMode) {
+      void devOpenLogFile();
+    } else if (action === "dev-open-data" && state.devMode) {
+      void devOpenDataFolder();
     } else if (action === "open-export-vault") {
       void (async () => {
         try {
@@ -1282,6 +1713,25 @@ function wireEvents(): void {
         antigravity_exe_override: null,
         antigravity_appdata_override: null,
       });
+    }
+  });
+
+  root.addEventListener("input", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!(target instanceof HTMLInputElement)) return;
+    if (state.modal?.kind === "export_vault") {
+      if (target.id === "export-password-input") {
+        state.modal.password = target.value;
+        state.modal.error = undefined;
+      } else if (target.id === "export-password-confirm") {
+        state.modal.confirm = target.value;
+        state.modal.error = undefined;
+      }
+    } else if (state.modal?.kind === "import_vault") {
+      if (target.id === "import-password-input") {
+        state.modal.password = target.value;
+        state.modal.error = undefined;
+      }
     }
   });
 
@@ -1322,6 +1772,14 @@ function wireEvents(): void {
       void updateSettingsPatch({ start_with_windows: target.checked });
     } else if (key === "hotkey_enabled") {
       void updateSettingsPatch({ hotkey_enabled: target.checked });
+    } else if (key === "dev_trace" && state.devMode) {
+      void (async () => {
+        const enabled = await devSetTraceEnabled(target.checked);
+        if (state.devDiagnostics) {
+          state.devDiagnostics = { ...state.devDiagnostics, trace_enabled: enabled };
+        }
+        render();
+      })();
     }
   });
 
@@ -1380,33 +1838,45 @@ function wireEvents(): void {
         }
       })();
     } else if (form.id === "export-vault-form" && state.modal?.kind === "export_vault") {
-      const pw = (document.getElementById("export-password-input") as HTMLInputElement | null)?.value ?? "";
-      const confirm = (document.getElementById("export-password-confirm") as HTMLInputElement | null)?.value ?? "";
+      const pwInput = document.getElementById("export-password-input") as HTMLInputElement | null;
+      const confirmInput = document.getElementById("export-password-confirm") as HTMLInputElement | null;
+      const pw = pwInput?.value ?? state.modal.password ?? "";
+      const confirm = confirmInput?.value ?? state.modal.confirm ?? "";
+      state.modal.password = pw;
+      state.modal.confirm = confirm;
       if (pw !== confirm) {
-        state.banner = { kind: "error", text: "Export passwords do not match." };
+        state.modal.error = "Export passwords do not match.";
         render();
         return;
       }
       const destPath = state.modal.destPath;
       void (async () => {
         state.busy = true;
+        if (state.modal?.kind === "export_vault") state.modal.error = undefined;
         render();
         try {
           const count = await exportVault(pw, destPath);
           state.modal = null;
           state.banner = { kind: "info", text: `Exported ${count} account(s) to encrypted vault.` };
         } catch (err) {
-          state.banner = { kind: "error", text: formatError(err).message };
+          if (state.modal?.kind === "export_vault") {
+            state.modal.error = formatError(err).message;
+          } else {
+            state.banner = { kind: "error", text: formatError(err).message };
+          }
         } finally {
           state.busy = false;
           render();
         }
       })();
     } else if (form.id === "import-vault-form" && state.modal?.kind === "import_vault") {
-      const pw = (document.getElementById("import-password-input") as HTMLInputElement | null)?.value ?? "";
+      const pwInput = document.getElementById("import-password-input") as HTMLInputElement | null;
+      const pw = pwInput?.value ?? state.modal.password ?? "";
+      state.modal.password = pw;
       const srcPath = state.modal.srcPath;
       void (async () => {
         state.busy = true;
+        if (state.modal?.kind === "import_vault") state.modal.error = undefined;
         render();
         try {
           const summary = await importVault(pw, srcPath);
@@ -1417,7 +1887,11 @@ function wireEvents(): void {
           };
           await refreshAll();
         } catch (err) {
-          state.banner = { kind: "error", text: formatError(err).message };
+          if (state.modal?.kind === "import_vault") {
+            state.modal.error = formatError(err).message;
+          } else {
+            state.banner = { kind: "error", text: formatError(err).message };
+          }
         } finally {
           state.busy = false;
           render();
@@ -1511,6 +1985,10 @@ function wireEvents(): void {
     });
   });
 
+  window.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+  });
+
   window.addEventListener("keydown", (event) => {
     if (state.recordingHotkey) {
       event.preventDefault();
@@ -1546,7 +2024,9 @@ async function bootstrap(): Promise<void> {
     });
     await listen<UpdateState>("update-state-changed", (event) => {
       state.updateState = event.payload;
-      render();
+      if (!state.modal) {
+        render();
+      }
     });
     await listen("tray://open-capture", () => {
       state.tab = "accounts";

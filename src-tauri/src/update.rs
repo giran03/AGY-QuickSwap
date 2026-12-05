@@ -44,9 +44,12 @@ pub struct UpdateState {
     pub last_checked_at: Option<u64>,
     pub error: Option<String>,
     pub whats_new_version: Option<String>,
+    #[serde(default)]
+    pub is_preview: bool,
 }
 
 static STATE: OnceLock<Mutex<UpdateState>> = OnceLock::new();
+static PREVIEW_STATE: OnceLock<Mutex<Option<UpdateState>>> = OnceLock::new();
 static OPERATION_BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn is_configured() -> bool {
@@ -83,12 +86,78 @@ fn state_lock() -> &'static Mutex<UpdateState> {
             last_checked_at: cfg.last_update_check_at,
             error: None,
             whats_new_version,
+            is_preview: false,
         })
     })
 }
 
+fn preview_lock() -> &'static Mutex<Option<UpdateState>> {
+    PREVIEW_STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn build_preview_state(kind: &str, base: &UpdateState) -> Option<UpdateState> {
+    match kind {
+        "available" => Some(UpdateState {
+            configured: true,
+            current_version: base.current_version.clone(),
+            status: UpdateStatusKind::Available,
+            mode: base.mode,
+            available_version: Some("99.0.0-dev".into()),
+            release_notes: Some("Simulated release notes:\n- Preview update available state\n- No files or network calls are executed".into()),
+            progress_percent: None,
+            last_checked_at: base.last_checked_at,
+            error: None,
+            whats_new_version: None,
+            is_preview: true,
+        }),
+        "ready" => Some(UpdateState {
+            configured: true,
+            current_version: base.current_version.clone(),
+            status: UpdateStatusKind::Ready,
+            mode: base.mode,
+            available_version: Some("99.0.0-dev".into()),
+            release_notes: Some("Simulated download verified (99.0.0-dev).".into()),
+            progress_percent: Some(100),
+            last_checked_at: base.last_checked_at,
+            error: None,
+            whats_new_version: None,
+            is_preview: true,
+        }),
+        "install_failed" => Some(UpdateState {
+            configured: true,
+            current_version: base.current_version.clone(),
+            status: UpdateStatusKind::InstallFailed,
+            mode: base.mode,
+            available_version: Some("99.0.0-dev".into()),
+            release_notes: None,
+            progress_percent: None,
+            last_checked_at: base.last_checked_at,
+            error: Some("Simulated failure: preview error state (no real install ran).".into()),
+            whats_new_version: None,
+            is_preview: true,
+        }),
+        _ => None,
+    }
+}
+
 fn snapshot_state() -> UpdateState {
-    state_lock().lock().map(|g| g.clone()).unwrap_or_else(|e| e.into_inner().clone())
+    let real = state_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    // Real download/install always takes priority over preview.
+    if matches!(
+        real.status,
+        UpdateStatusKind::Downloading | UpdateStatusKind::Installing | UpdateStatusKind::Installed
+    ) {
+        return real;
+    }
+    if let Ok(p) = preview_lock().lock() {
+        if let Some(prev) = p.as_ref() {
+            return prev.clone();
+        }
+    }
+    real
 }
 
 fn emit_state(app: &AppHandle) {
@@ -417,12 +486,52 @@ pub fn check_for_updates(app: AppHandle) -> Result<UpdateState, AppError> {
 
 #[tauri::command]
 pub fn download_and_install_update(app: AppHandle) -> Result<UpdateState, AppError> {
+    if snapshot_state().is_preview {
+        return Err(AppError::InvalidPayload(
+            "Preview mode: simulated update — no download or install executed.".into(),
+        ));
+    }
     run_download_and_install_sync(&app)
 }
 
 #[tauri::command]
 pub fn restart_to_update(app: AppHandle) -> Result<(), AppError> {
+    if snapshot_state().is_preview {
+        return Err(AppError::InvalidPayload(
+            "Preview mode: simulated update — restart skipped.".into(),
+        ));
+    }
     app.restart();
+}
+
+#[tauri::command]
+pub fn dev_preview_update(app: AppHandle, kind: String) -> Result<UpdateState, AppError> {
+    if !crate::dev::dev_mode() {
+        return Err(AppError::InvalidPayload(
+            "Dev previews are only available in dev mode.".into(),
+        ));
+    }
+    let real = state_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    if matches!(
+        real.status,
+        UpdateStatusKind::Downloading | UpdateStatusKind::Installing
+    ) {
+        return Err(AppError::InvalidPayload(
+            "Cannot preview while a real update is downloading or installing.".into(),
+        ));
+    }
+    if let Ok(mut p) = preview_lock().lock() {
+        *p = if kind == "reset" {
+            None
+        } else {
+            build_preview_state(&kind, &real)
+        };
+    }
+    emit_state(&app);
+    Ok(snapshot_state())
 }
 
 #[tauri::command]
@@ -491,5 +600,27 @@ mod tests {
     fn sanitize_release_notes_strips_markdown_noise() {
         let cleaned = sanitize_release_notes("## What's New\n- **Added** `auto-update` support");
         assert_eq!(cleaned, "What's New\n- Added auto-update support");
+    }
+
+    #[test]
+    fn preview_state_is_separate_from_real_state_and_reset_restores_real() {
+        let base = UpdateState {
+            configured: false,
+            current_version: "0.1.0".into(),
+            status: UpdateStatusKind::Idle,
+            mode: UpdateMode::NotifyMe,
+            available_version: None,
+            release_notes: None,
+            progress_percent: None,
+            last_checked_at: None,
+            error: None,
+            whats_new_version: None,
+            is_preview: false,
+        };
+        let prev = build_preview_state("available", &base).unwrap();
+        assert!(prev.is_preview);
+        assert_eq!(prev.available_version.as_deref(), Some("99.0.0-dev"));
+        assert_eq!(base.available_version, None);
+        assert!(build_preview_state("reset", &base).is_none());
     }
 }
